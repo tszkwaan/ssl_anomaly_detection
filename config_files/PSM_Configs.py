@@ -3,7 +3,10 @@ class Config(object):
         # ==========================
         # 1. Model Architecture Parameters
         # ==========================
-        self.input_channels = 25   # Number of features in PSM dataset
+        self.input_channels = 75   # Number of features in PSM dataset
+                                    # Original: 25 channels
+                                    # Enhanced: 25 (normalized) + 25 (mean) + 25 (std) = 75 channels
+                                    # This preserves absolute value information while preventing data leakage
         self.kernel_size = 8       # Convolution kernel size, set smaller for Window=100
         self.stride = 1            # Stride
         self.final_out_channels = 128 # Feature depth of encoder output

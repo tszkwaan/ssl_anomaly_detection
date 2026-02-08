@@ -20,7 +20,7 @@ def create_windows(data, window_size, stride):
         samples.append(data[start:end, :])
     return np.array(samples).transpose(0, 2, 1)
 
-def normalize_per_window(windows, epsilon=1e-8, min_std_threshold=1e-5):
+def normalize_per_window(windows, epsilon=1e-8, min_std_threshold=1e-5, preserve_absolute_info=True):
     """
     Normalize each window independently to prevent data leakage.
     Each window is normalized using its own mean and std.
@@ -30,22 +30,40 @@ def normalize_per_window(windows, epsilon=1e-8, min_std_threshold=1e-5):
     tiny noise into large fluctuations. We use epsilon in denominator and
     threshold to prevent this issue.
     
+    Method 2 Enhancement: Preserve absolute value information by adding
+    original mean and std as additional features. This helps maintain
+    anomaly detection performance (especially AUROC) while preventing data leakage.
+    
     Args:
         windows: numpy array of shape (n_windows, n_channels, window_size)
         epsilon: Small value added to std to prevent division by zero and noise amplification
         min_std_threshold: If std < threshold, treat as constant (no normalization needed)
+        preserve_absolute_info: If True, add original mean and std as additional channels
     
     Returns:
-        normalized_windows: normalized windows with same shape
+        normalized_windows: 
+            - If preserve_absolute_info=False: shape (n_windows, n_channels, window_size)
+            - If preserve_absolute_info=True: shape (n_windows, n_channels*3, window_size)
+              where additional channels are: [normalized_data, mean_repeated, std_repeated]
     """
     normalized_windows = np.zeros_like(windows)
     n_windows = windows.shape[0]
+    n_channels = windows.shape[1]
+    window_size = windows.shape[2]
+    
+    # Store original statistics for each window
+    original_means = np.zeros((n_windows, n_channels))
+    original_stds = np.zeros((n_windows, n_channels))
     
     for i in range(n_windows):
         window = windows[i]  # Shape: (n_channels, window_size)
         # Calculate mean and std for each channel in this window
         mean = np.mean(window, axis=1, keepdims=True)  # Shape: (n_channels, 1)
         std = np.std(window, axis=1, keepdims=True)    # Shape: (n_channels, 1)
+        
+        # Store original statistics (only from current window - no data leakage)
+        original_means[i] = mean.squeeze()
+        original_stds[i] = std.squeeze()
         
         # Prevent noise amplification in stable windows
         # If std is too small, the window is essentially constant
@@ -61,7 +79,27 @@ def normalize_per_window(windows, epsilon=1e-8, min_std_threshold=1e-5):
     
     # Handle NaN/Inf that might occur during normalization
     normalized_windows = np.nan_to_num(normalized_windows, posinf=0, neginf=0)
-    return normalized_windows
+    original_means = np.nan_to_num(original_means, posinf=0, neginf=0)
+    original_stds = np.nan_to_num(original_stds, posinf=0, neginf=0)
+    
+    if preserve_absolute_info:
+        # Method 2: Add original mean and std as additional channels
+        # Repeat mean and std across time dimension to match window_size
+        # Shape: (n_windows, n_channels, window_size) -> (n_windows, n_channels, window_size)
+        mean_repeated = np.repeat(original_means[:, :, np.newaxis], window_size, axis=2)
+        std_repeated = np.repeat(original_stds[:, :, np.newaxis], window_size, axis=2)
+        
+        # Concatenate: [normalized_data, mean, std]
+        # Shape: (n_windows, n_channels*3, window_size)
+        enhanced_windows = np.concatenate([
+            normalized_windows,  # (n_windows, n_channels, window_size)
+            mean_repeated,       # (n_windows, n_channels, window_size)
+            std_repeated         # (n_windows, n_channels, window_size)
+        ], axis=1)
+        
+        return enhanced_windows
+    else:
+        return normalized_windows
 
 def main():
     print(f"Loading CSV files from {DATA_PATH}...")
@@ -101,10 +139,14 @@ def main():
     
     # 4. Normalize each window independently (per-window normalization)
     # This ensures no data leakage: each window is normalized using only its own statistics
-    print("Normalizing windows (per-window normalization to prevent data leakage)...")
-    X_train = normalize_per_window(X_train)
-    X_val = normalize_per_window(X_val)
-    X_test = normalize_per_window(X_test)
+    # Method 2: Preserve absolute value information by adding original mean and std as features
+    print("Normalizing windows (per-window normalization with absolute info preservation)...")
+    X_train = normalize_per_window(X_train, preserve_absolute_info=True)
+    X_val = normalize_per_window(X_val, preserve_absolute_info=True)
+    X_test = normalize_per_window(X_test, preserve_absolute_info=True)
+    
+    # Print shape information
+    print(f"Enhanced window shape: {X_train.shape} (original: {X_train.shape[1]//3} channels, now {X_train.shape[1]} channels)")
     
     y_test = []
     n_test_windows = len(X_test)
