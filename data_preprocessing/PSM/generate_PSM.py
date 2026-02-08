@@ -20,6 +20,49 @@ def create_windows(data, window_size, stride):
         samples.append(data[start:end, :])
     return np.array(samples).transpose(0, 2, 1)
 
+def normalize_per_window(windows, epsilon=1e-8, min_std_threshold=1e-5):
+    """
+    Normalize each window independently to prevent data leakage.
+    Each window is normalized using its own mean and std.
+    
+    Important: Prevents noise amplification in stable windows.
+    When a window has very stable data (low std), normalization can amplify
+    tiny noise into large fluctuations. We use epsilon in denominator and
+    threshold to prevent this issue.
+    
+    Args:
+        windows: numpy array of shape (n_windows, n_channels, window_size)
+        epsilon: Small value added to std to prevent division by zero and noise amplification
+        min_std_threshold: If std < threshold, treat as constant (no normalization needed)
+    
+    Returns:
+        normalized_windows: normalized windows with same shape
+    """
+    normalized_windows = np.zeros_like(windows)
+    n_windows = windows.shape[0]
+    
+    for i in range(n_windows):
+        window = windows[i]  # Shape: (n_channels, window_size)
+        # Calculate mean and std for each channel in this window
+        mean = np.mean(window, axis=1, keepdims=True)  # Shape: (n_channels, 1)
+        std = np.std(window, axis=1, keepdims=True)    # Shape: (n_channels, 1)
+        
+        # Prevent noise amplification in stable windows
+        # If std is too small, the window is essentially constant
+        # In this case, we center the data (subtract mean) but don't scale
+        # Otherwise, use epsilon in denominator to prevent amplification
+        mask_stable = std < min_std_threshold
+        std_safe = np.where(mask_stable, 1.0, std + epsilon)
+        
+        # Normalize: (x - mean) / (std + epsilon)
+        # For stable windows (std < threshold), this becomes (x - mean) / 1.0 = (x - mean)
+        # This centers the data without amplifying noise
+        normalized_windows[i] = (window - mean) / std_safe
+    
+    # Handle NaN/Inf that might occur during normalization
+    normalized_windows = np.nan_to_num(normalized_windows, posinf=0, neginf=0)
+    return normalized_windows
+
 def main():
     print(f"Loading CSV files from {DATA_PATH}...")
     
@@ -46,29 +89,22 @@ def main():
 
     print(f"Train NaN check: {np.isnan(train_vals).any()}") # Should display False
 
-    # 3. Normalize
-    mean = np.mean(train_vals, axis=0)
-    std = np.std(train_vals, axis=0)
-    std[std < 1e-5] = 1.0 # Avoid division by zero
-
-    train_norm = (train_vals - mean) / std
-    val_norm   = (val_vals - mean) / std
-    test_norm  = (test_vals - mean) / std
-    
-    # Second cleaning pass
-    train_norm = np.nan_to_num(train_norm)
-    val_norm   = np.nan_to_num(val_norm)
-    test_norm  = np.nan_to_num(test_norm)
-
-    # 4. Create windows
+    # 3. Create windows FIRST (before normalization to prevent data leakage)
     print("Slicing windows...")
-    X_train = create_windows(train_norm, WIN_SIZE, STRIDE)
+    X_train = create_windows(train_vals, WIN_SIZE, STRIDE)
     y_train = np.zeros(len(X_train))
     
-    X_val = create_windows(val_norm, WIN_SIZE, STRIDE)
+    X_val = create_windows(val_vals, WIN_SIZE, STRIDE)
     y_val = np.zeros(len(X_val))
     
-    X_test = create_windows(test_norm, WIN_SIZE, WIN_SIZE)
+    X_test = create_windows(test_vals, WIN_SIZE, WIN_SIZE)
+    
+    # 4. Normalize each window independently (per-window normalization)
+    # This ensures no data leakage: each window is normalized using only its own statistics
+    print("Normalizing windows (per-window normalization to prevent data leakage)...")
+    X_train = normalize_per_window(X_train)
+    X_val = normalize_per_window(X_val)
+    X_test = normalize_per_window(X_test)
     
     y_test = []
     n_test_windows = len(X_test)
