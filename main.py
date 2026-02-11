@@ -10,6 +10,8 @@ from trainer.trainer import Trainer, model_evaluate
 from models.TC import TC
 from utils import _calc_metrics, copy_Files
 from models.model import base_Model
+from models.reconstruction_head import ReconstructionHead
+from dataloader.mask_generator import MaskGenerator
 # Args selections
 start_time = datetime.now()
 
@@ -88,6 +90,19 @@ logger.debug("Data loaded ...")
 model = base_Model(configs).to(device)
 temporal_contr_model = TC(configs, device).to(device)
 
+# Initialize Masked Reconstruction components (only for self-supervised training)
+reconstruction_head = None
+recon_optimizer = None
+mask_generator = None
+if training_mode == "self_supervised":
+    reconstruction_head = ReconstructionHead(configs).to(device)
+    recon_optimizer = torch.optim.Adam(reconstruction_head.parameters(), lr=configs.lr, betas=(configs.beta1, configs.beta2), weight_decay=3e-4)
+    mask_generator = MaskGenerator(
+        mask_ratio=configs.MaskedRecon.mask_ratio,
+        use_mask_token=configs.MaskedRecon.use_mask_token,
+        mask_token_value=configs.MaskedRecon.mask_token_value
+    )
+
 if training_mode == "fine_tune":
     # load saved model of this experiment
     load_from = os.path.join(os.path.join(logs_save_dir, experiment_description, run_description, f"self_supervised_seed_{SEED}", "saved_models"))
@@ -102,6 +117,9 @@ if training_mode == "fine_tune":
                 del pretrained_dict[i]
     model_dict.update(pretrained_dict)
     model.load_state_dict(model_dict)
+    # Load reconstruction head if available (for future use)
+    if reconstruction_head is not None and "reconstruction_head_state_dict" in chkpoint:
+        reconstruction_head.load_state_dict(chkpoint["reconstruction_head_state_dict"])
 
 if training_mode == "train_linear" or "tl" in training_mode:
     load_from = os.path.join(os.path.join(logs_save_dir, experiment_description, run_description, f"self_supervised_seed_{SEED}", "saved_models"))
@@ -145,7 +163,7 @@ if training_mode == "self_supervised":  # to do it only once
     copy_Files(os.path.join(logs_save_dir, experiment_description, run_description), data_type)
 
 # Trainer
-Trainer(model, temporal_contr_model, model_optimizer, temporal_contr_optimizer, train_dl, valid_dl, test_dl, device, logger, configs, experiment_log_dir, training_mode)
+Trainer(model, temporal_contr_model, model_optimizer, temporal_contr_optimizer, train_dl, valid_dl, test_dl, device, logger, configs, experiment_log_dir, training_mode, reconstruction_head, recon_optimizer, mask_generator)
 
 if training_mode != "self_supervised":
     # Testing

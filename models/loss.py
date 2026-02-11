@@ -1,5 +1,6 @@
 import torch
 import numpy as np
+import torch.nn.functional as F
 
 class NTXentLoss(torch.nn.Module):
 
@@ -62,3 +63,26 @@ class NTXentLoss(torch.nn.Module):
         loss = self.criterion(logits, labels)
 
         return loss / (2 * self.batch_size)
+
+
+def masked_reconstruction_loss(reconstructed, original, mask):
+    """
+    Compute reconstruction loss only on masked positions.
+    
+    Args:
+        reconstructed: Reconstructed tensor of shape (batch_size, channels, window_size)
+        original: Original tensor of shape (batch_size, channels, window_size)
+        mask: Boolean mask tensor of shape (batch_size, channels, window_size)
+              True indicates masked position
+    
+    Returns:
+        loss: Mean squared error loss on masked positions only
+    """
+    # Only compute loss on masked positions
+    masked_recon = reconstructed[mask]
+    masked_orig = original[mask]
+    
+    # Use MSE loss
+    loss = F.mse_loss(masked_recon, masked_orig)
+    
+    return loss

@@ -9,11 +9,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 from tqdm import tqdm
 
-from models.loss import NTXentLoss
+from models.loss import NTXentLoss, masked_reconstruction_loss
 
 
 
-def Trainer(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, train_dl, valid_dl, test_dl, device, logger, config, experiment_log_dir, training_mode):
+def Trainer(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, train_dl, valid_dl, test_dl, device, logger, config, experiment_log_dir, training_mode, reconstruction_head=None, recon_optimizer=None, mask_generator=None):
     # Start training
     logger.debug("Training started ....")
 
@@ -31,7 +31,7 @@ def Trainer(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, t
         print(f"{'='*60}")
         
         # Train and validate
-        train_loss, train_acc = model_train(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, criterion, train_dl, config, device, training_mode, epoch, total_epochs)
+        train_loss, train_acc = model_train(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, criterion, train_dl, config, device, training_mode, epoch, total_epochs, reconstruction_head, recon_optimizer, mask_generator)
         valid_loss, valid_acc, _, _ = model_evaluate(model, temporal_contr_model, valid_dl, device, training_mode)
         if training_mode != 'self_supervised':  # use scheduler in all other modes.
             scheduler.step(valid_loss)
@@ -57,6 +57,8 @@ def Trainer(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, t
 
     os.makedirs(os.path.join(experiment_log_dir, "saved_models"), exist_ok=True)
     chkpoint = {'model_state_dict': model.state_dict(), 'temporal_contr_model_state_dict': temporal_contr_model.state_dict()}
+    if reconstruction_head is not None:
+        chkpoint['reconstruction_head_state_dict'] = reconstruction_head.state_dict()
     torch.save(chkpoint, os.path.join(experiment_log_dir, "saved_models", f'ckp_last.pt'))
 
     if training_mode != "self_supervised":  # no need to run the evaluation for self-supervised mode.
@@ -68,11 +70,13 @@ def Trainer(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, t
     logger.debug("\n################## Training is Done! #########################")
 
 
-def model_train(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, criterion, train_loader, config, device, training_mode, epoch=1, total_epochs=1):
+def model_train(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, criterion, train_loader, config, device, training_mode, epoch=1, total_epochs=1, reconstruction_head=None, recon_optimizer=None, mask_generator=None):
     total_loss = []
     total_acc = []
     model.train()
     temporal_contr_model.train()
+    if reconstruction_head is not None:
+        reconstruction_head.train()
 
     # Calculate total number of batches
     total_batches = len(train_loader)
@@ -91,6 +95,8 @@ def model_train(model, temporal_contr_model, model_optimizer, temp_cont_optimize
         # optimizer
         model_optimizer.zero_grad()
         temp_cont_optimizer.zero_grad()
+        if recon_optimizer is not None:
+            recon_optimizer.zero_grad()
 
         if training_mode == "self_supervised":
             predictions1, features1 = model(aug1)
@@ -106,6 +112,21 @@ def model_train(model, temporal_contr_model, model_optimizer, temp_cont_optimize
             # normalize projection feature vectors
             zis = temp_cont_lstm_feat1 
             zjs = temp_cont_lstm_feat2 
+            
+            # Masked Reconstruction (if enabled)
+            mask_recon_loss = torch.tensor(0.0, device=device)
+            if reconstruction_head is not None and mask_generator is not None:
+                # Generate mask and apply to original data
+                masked_data, mask = mask_generator.apply_mask(data)
+                
+                # Get features from masked input
+                _, masked_features = model(masked_data)
+                
+                # Reconstruct original input
+                reconstructed = reconstruction_head(masked_features)
+                
+                # Compute reconstruction loss only on masked positions
+                mask_recon_loss = masked_reconstruction_loss(reconstructed, data, mask)
 
         else:
             output = model(data)
@@ -114,9 +135,10 @@ def model_train(model, temporal_contr_model, model_optimizer, temp_cont_optimize
         if training_mode == "self_supervised":
             lambda1 = 1
             lambda2 = 0.7
+            lambda3 = config.MaskedRecon.lambda3 if hasattr(config, 'MaskedRecon') else 0.0
             nt_xent_criterion = NTXentLoss(device, config.batch_size, config.Context_Cont.temperature,
                                            config.Context_Cont.use_cosine_similarity)
-            loss = (temp_cont_loss1 + temp_cont_loss2) * lambda1 +  nt_xent_criterion(zis, zjs) * lambda2
+            loss = (temp_cont_loss1 + temp_cont_loss2) * lambda1 +  nt_xent_criterion(zis, zjs) * lambda2 + mask_recon_loss * lambda3
             
         else: # supervised training or fine tuining
             predictions, features = output
@@ -134,9 +156,13 @@ def model_train(model, temporal_contr_model, model_optimizer, temp_cont_optimize
         # Gradient clipping to prevent gradient explosion
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         torch.nn.utils.clip_grad_norm_(temporal_contr_model.parameters(), max_norm=1.0)
+        if reconstruction_head is not None:
+            torch.nn.utils.clip_grad_norm_(reconstruction_head.parameters(), max_norm=1.0)
         
         model_optimizer.step()
         temp_cont_optimizer.step()
+        if recon_optimizer is not None:
+            recon_optimizer.step()
         
         # Update progress bar to show current loss and average loss
         current_loss = loss.item()
