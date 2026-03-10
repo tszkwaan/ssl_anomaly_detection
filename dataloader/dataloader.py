@@ -81,13 +81,13 @@ def data_generator(data_path, configs, training_mode):
 
     train_loader = torch.utils.data.DataLoader(dataset=train_dataset, batch_size=configs.batch_size,
                                                shuffle=True, drop_last=configs.drop_last,
-                                               num_workers=0)
+                                               num_workers=8, pin_memory=True)
     valid_loader = torch.utils.data.DataLoader(dataset=valid_dataset, batch_size=configs.batch_size,
                                                shuffle=False, drop_last=configs.drop_last,
-                                               num_workers=0)
+                                               num_workers=8, pin_memory=True)
 
     test_loader = torch.utils.data.DataLoader(dataset=test_dataset, batch_size=configs.batch_size,
                                               shuffle=False, drop_last=False,
-                                              num_workers=0)
+                                              num_workers=8, pin_memory=True)
 
     return train_loader, valid_loader, test_loader

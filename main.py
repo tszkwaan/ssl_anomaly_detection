@@ -51,7 +51,15 @@ logs_save_dir = args.logs_save_dir
 os.makedirs(logs_save_dir, exist_ok=True)
 
 
-exec(f'from config_files.{data_type}_Configs import Config as Configs')
+# Handle case-insensitive config file matching
+# Config files use capital first letter (e.g., Pizza_Configs.py), but dataset name might be lowercase
+config_module_name = data_type
+if data_type.lower() == 'pizza':
+    config_module_name = 'Pizza'  # Match Pizza_Configs.py
+elif data_type.lower() == 'psm':
+    config_module_name = 'PSM'  # Match PSM_Configs.py
+
+exec(f'from config_files.{config_module_name}_Configs import Config as Configs')
 configs = Configs()
 
 # ##### fix random seeds for reproducibility ########
@@ -81,7 +89,10 @@ logger.debug("=" * 45)
 
 # Load datasets
 # Use home_path to construct data path, ensuring correct operation in environments like Colab
-data_path = os.path.join(args.home_path, "data", data_type)
+# Handle case-insensitive data directory matching (data/pizza vs data/Pizza)
+data_dir_name = data_type.lower()  # Use lowercase for data directory (data/pizza)
+data_path = os.path.join(args.home_path, "data", data_dir_name)
+logger.debug(f"Dataset name: {data_type} -> Data dir: {data_dir_name}")
 logger.debug(f"Loading data from: {data_path}")
 train_dl, valid_dl, test_dl = data_generator(data_path, configs, training_mode)
 logger.debug("Data loaded ...")

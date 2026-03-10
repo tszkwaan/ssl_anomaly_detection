@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 
 sys.path.append("..")
 import numpy as np
@@ -7,7 +8,37 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.cuda.amp import autocast, GradScaler
 from tqdm import tqdm
+
+# ===== GPU Performance Optimizations =====
+# Enable TF32 on A100/Ampere GPUs (3-4x speedup for matmul/conv)
+torch.backends.cuda.matmul.allow_tf32 = True
+torch.backends.cudnn.allow_tf32 = True
+# Let cuDNN auto-tune the best algorithm for current input dimensions
+torch.backends.cudnn.benchmark = True
+
+# #region agent log
+import json
+try:
+    log_path = '/Users/chongtszkwan/Downloads/TS-TCC/.cursor/debug.log'
+    with open(log_path, 'a') as f:
+        log_entry = json.dumps({
+            "location": "trainer/trainer.py:12",
+            "message": "Checking models/loss.py import",
+            "data": {
+                "loss_py_exists": os.path.exists("models/loss.py"),
+                "cwd": os.getcwd(),
+                "sys_path": sys.path[:3]
+            },
+            "timestamp": int(__import__('time').time() * 1000),
+            "runId": "debug_run_1",
+            "hypothesisId": "A"
+        }) + "\n"
+        f.write(log_entry)
+except Exception as e:
+    pass
+# #endregion
 
 from models.loss import NTXentLoss, masked_reconstruction_loss
 
@@ -20,6 +51,10 @@ def Trainer(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, t
     criterion = nn.CrossEntropyLoss()
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(model_optimizer, 'min')
 
+    # AMP (Automatic Mixed Precision) for A100/Ampere GPU acceleration
+    scaler = GradScaler()
+    print(f"🚀 AMP (Mixed Precision) enabled | TF32 enabled | cuDNN benchmark enabled")
+
     # Calculate total number of epochs and progress
     total_epochs = config.num_epoch
     
@@ -31,7 +66,7 @@ def Trainer(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, t
         print(f"{'='*60}")
         
         # Train and validate
-        train_loss, train_acc = model_train(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, criterion, train_dl, config, device, training_mode, epoch, total_epochs, reconstruction_head, recon_optimizer, mask_generator)
+        train_loss, train_acc = model_train(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, criterion, train_dl, config, device, training_mode, epoch, total_epochs, reconstruction_head, recon_optimizer, mask_generator, scaler=scaler)
         valid_loss, valid_acc, _, _ = model_evaluate(model, temporal_contr_model, valid_dl, device, training_mode)
         if training_mode != 'self_supervised':  # use scheduler in all other modes.
             scheduler.step(valid_loss)
@@ -51,7 +86,7 @@ def Trainer(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, t
                          f'Train Loss     : {train_loss:.4f}\t | \tTrain Accuracy     : {train_acc:2.4f}\n'
                          f'Valid Loss     : {valid_loss:.4f}\t | \tValid Accuracy     : {valid_acc:2.4f}')
             
-            # 同時打印到控制台
+            # Also print to console
             print(f"Train Loss     : {train_loss:.4f}\t | \tTrain Accuracy     : {train_acc:2.4f}")
             print(f"Valid Loss     : {valid_loss:.4f}\t | \tValid Accuracy     : {valid_acc:2.4f}")
 
@@ -70,7 +105,7 @@ def Trainer(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, t
     logger.debug("\n################## Training is Done! #########################")
 
 
-def model_train(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, criterion, train_loader, config, device, training_mode, epoch=1, total_epochs=1, reconstruction_head=None, recon_optimizer=None, mask_generator=None):
+def model_train(model, temporal_contr_model, model_optimizer, temp_cont_optimizer, criterion, train_loader, config, device, training_mode, epoch=1, total_epochs=1, reconstruction_head=None, recon_optimizer=None, mask_generator=None, scaler=None):
     total_loss = []
     total_acc = []
     model.train()
@@ -87,63 +122,77 @@ def model_train(model, temporal_contr_model, model_optimizer, temp_cont_optimize
                 leave=False, 
                 ncols=100)
 
+    # Initialize profiling variables
+    total_data_load_time = 0.0
+    total_transfer_time = 0.0
+    total_compute_time = 0.0
+    profile_batches = min(5, total_batches)  # Profile first 5 batches only
+
+    # Record DataLoader wait time (before loop starts)
+    data_load_start = time.time()
+
     for batch_idx, (data, labels, aug1, aug2) in pbar:
-        # send to device
+        # 1. Measure data loading time (includes CPU-side augmentation)
+        data_load_time = time.time() - data_load_start
+        total_data_load_time += data_load_time
+
+        # 2. Measure CPU->GPU transfer time
+        transfer_start = time.time()
         data, labels = data.float().to(device), labels.long().to(device)
         aug1, aug2 = aug1.float().to(device), aug2.float().to(device)
+        transfer_time = time.time() - transfer_start
+        total_transfer_time += transfer_time
 
+        # 3. Measure GPU compute time (Forward + Backward)
+        compute_start = time.time()
+        
         # optimizer
         model_optimizer.zero_grad()
         temp_cont_optimizer.zero_grad()
         if recon_optimizer is not None:
             recon_optimizer.zero_grad()
 
-        if training_mode == "self_supervised":
-            predictions1, features1 = model(aug1)
-            predictions2, features2 = model(aug2)
+        # === AMP autocast: runs forward pass in FP16 for speed ===
+        with autocast():
+            if training_mode == "self_supervised":
+                predictions1, features1 = model(aug1)
+                predictions2, features2 = model(aug2)
 
-            # normalize projection feature vectors
-            features1 = F.normalize(features1, dim=1)
-            features2 = F.normalize(features2, dim=1)
+                # normalize projection feature vectors
+                features1 = F.normalize(features1, dim=1)
+                features2 = F.normalize(features2, dim=1)
 
-            temp_cont_loss1, temp_cont_lstm_feat1 = temporal_contr_model(features1, features2)
-            temp_cont_loss2, temp_cont_lstm_feat2 = temporal_contr_model(features2, features1)
+                temp_cont_loss1, temp_cont_lstm_feat1 = temporal_contr_model(features1, features2)
+                temp_cont_loss2, temp_cont_lstm_feat2 = temporal_contr_model(features2, features1)
 
-            # normalize projection feature vectors
-            zis = temp_cont_lstm_feat1 
-            zjs = temp_cont_lstm_feat2 
-            
-            # Masked Reconstruction (if enabled)
-            mask_recon_loss = torch.tensor(0.0, device=device)
-            if reconstruction_head is not None and mask_generator is not None:
-                # Generate mask and apply to original data
-                masked_data, mask = mask_generator.apply_mask(data)
+                # normalize projection feature vectors
+                zis = temp_cont_lstm_feat1 
+                zjs = temp_cont_lstm_feat2 
                 
-                # Get features from masked input
-                _, masked_features = model(masked_data)
-                
-                # Reconstruct original input
-                reconstructed = reconstruction_head(masked_features)
-                
-                # Compute reconstruction loss only on masked positions
-                mask_recon_loss = masked_reconstruction_loss(reconstructed, data, mask)
+                # Masked Reconstruction (if enabled)
+                mask_recon_loss = torch.tensor(0.0, device=device)
+                if reconstruction_head is not None and mask_generator is not None:
+                    masked_data, mask = mask_generator.apply_mask(data)
+                    _, masked_features = model(masked_data)
+                    reconstructed = reconstruction_head(masked_features)
+                    mask_recon_loss = masked_reconstruction_loss(reconstructed, data, mask)
 
-        else:
-            output = model(data)
+            else:
+                output = model(data)
 
-        # compute loss
-        if training_mode == "self_supervised":
-            lambda1 = 1
-            lambda2 = 0.7
-            lambda3 = config.MaskedRecon.lambda3 if hasattr(config, 'MaskedRecon') else 0.0
-            nt_xent_criterion = NTXentLoss(device, config.batch_size, config.Context_Cont.temperature,
-                                           config.Context_Cont.use_cosine_similarity)
-            loss = (temp_cont_loss1 + temp_cont_loss2) * lambda1 +  nt_xent_criterion(zis, zjs) * lambda2 + mask_recon_loss * lambda3
-            
-        else: # supervised training or fine tuining
-            predictions, features = output
-            loss = criterion(predictions, labels)
-            total_acc.append(labels.eq(predictions.detach().argmax(dim=1)).float().mean())
+            # compute loss (inside autocast)
+            if training_mode == "self_supervised":
+                lambda1 = 1
+                lambda2 = 0.7
+                lambda3 = config.MaskedRecon.lambda3 if hasattr(config, 'MaskedRecon') else 0.0
+                nt_xent_criterion = NTXentLoss(device, config.batch_size, config.Context_Cont.temperature,
+                                               config.Context_Cont.use_cosine_similarity)
+                loss = (temp_cont_loss1 + temp_cont_loss2) * lambda1 + nt_xent_criterion(zis, zjs) * lambda2 + mask_recon_loss * lambda3
+                
+            else:  # supervised training or fine tuning
+                predictions, features = output
+                loss = criterion(predictions, labels)
+                total_acc.append(labels.eq(predictions.detach().argmax(dim=1)).float().mean())
 
         # Check if loss is NaN or Inf
         if torch.isnan(loss) or torch.isinf(loss):
@@ -151,18 +200,52 @@ def model_train(model, temporal_contr_model, model_optimizer, temp_cont_optimize
             continue
 
         total_loss.append(loss.item())
-        loss.backward()
         
-        # Gradient clipping to prevent gradient explosion
-        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-        torch.nn.utils.clip_grad_norm_(temporal_contr_model.parameters(), max_norm=1.0)
-        if reconstruction_head is not None:
-            torch.nn.utils.clip_grad_norm_(reconstruction_head.parameters(), max_norm=1.0)
+        # === AMP scaled backward pass ===
+        if scaler is not None:
+            scaler.scale(loss).backward()
+            # Gradient clipping (must unscale first for AMP)
+            scaler.unscale_(model_optimizer)
+            scaler.unscale_(temp_cont_optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            torch.nn.utils.clip_grad_norm_(temporal_contr_model.parameters(), max_norm=1.0)
+            if reconstruction_head is not None:
+                if recon_optimizer is not None:
+                    scaler.unscale_(recon_optimizer)
+                torch.nn.utils.clip_grad_norm_(reconstruction_head.parameters(), max_norm=1.0)
+            scaler.step(model_optimizer)
+            scaler.step(temp_cont_optimizer)
+            if recon_optimizer is not None:
+                scaler.step(recon_optimizer)
+            scaler.update()
+        else:
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+            torch.nn.utils.clip_grad_norm_(temporal_contr_model.parameters(), max_norm=1.0)
+            if reconstruction_head is not None:
+                torch.nn.utils.clip_grad_norm_(reconstruction_head.parameters(), max_norm=1.0)
+            model_optimizer.step()
+            temp_cont_optimizer.step()
+            if recon_optimizer is not None:
+                recon_optimizer.step()
         
-        model_optimizer.step()
-        temp_cont_optimizer.step()
-        if recon_optimizer is not None:
-            recon_optimizer.step()
+        compute_time = time.time() - compute_start
+        total_compute_time += compute_time
+
+        # Print profiling diagnostics for first few batches
+        if batch_idx < profile_batches:
+            total_batch_time = data_load_time + transfer_time + compute_time
+            if total_batch_time > 0:
+                print(f"\n{'='*60}")
+                print(f"Batch {batch_idx} Performance Breakdown:")
+                print(f"  📦 DataLoader time:    {data_load_time:.3f}s ({data_load_time/total_batch_time*100:.1f}%)")
+                print(f"  🚚 CPU->GPU transfer:  {transfer_time:.3f}s ({transfer_time/total_batch_time*100:.1f}%)")
+                print(f"  🧠 GPU compute (AMP):  {compute_time:.3f}s ({compute_time/total_batch_time*100:.1f}%)")
+                print(f"  ⏱️  Total:             {total_batch_time:.3f}s")
+                print(f"{'='*60}")
+        
+        # Reset timer for next batch's DataLoader measurement
+        data_load_start = time.time()
         
         # Update progress bar to show current loss and average loss
         current_loss = loss.item()
@@ -175,6 +258,23 @@ def model_train(model, temporal_contr_model, model_optimizer, temp_cont_optimize
         })
 
     pbar.close()
+    
+    # Print average profiling stats for first N batches
+    if profile_batches > 0:
+        avg_data_load = total_data_load_time / profile_batches
+        avg_transfer = total_transfer_time / profile_batches
+        avg_compute = total_compute_time / profile_batches
+        avg_total = avg_data_load + avg_transfer + avg_compute
+        
+        if avg_total > 0:
+            print(f"\n{'='*60}")
+            print(f"📊 Average Performance (first {profile_batches} batches):")
+            print(f"  📦 Avg DataLoader:    {avg_data_load:.3f}s ({avg_data_load/avg_total*100:.1f}%)")
+            print(f"  🚚 Avg CPU->GPU:      {avg_transfer:.3f}s ({avg_transfer/avg_total*100:.1f}%)")
+            print(f"  🧠 Avg GPU compute:   {avg_compute:.3f}s ({avg_compute/avg_total*100:.1f}%)")
+            print(f"  ⏱️  Avg total:        {avg_total:.3f}s")
+            print(f"{'='*60}\n")
+    
     total_loss = torch.tensor(total_loss).mean()
 
     if training_mode == "self_supervised":

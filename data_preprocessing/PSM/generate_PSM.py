@@ -212,7 +212,7 @@ def main():
     # === Key fix: np.nan_to_num to handle infinity ===
     train_vals = np.nan_to_num(df_train.values.astype(np.float32), posinf=0, neginf=0)
     test_vals  = np.nan_to_num(df_test.values.astype(np.float32), posinf=0, neginf=0)
-    
+
     print(f"\nData shapes:")
     print(f"  Train: {train_vals.shape}")
     print(f"  Test: {test_vals.shape}")
@@ -286,21 +286,21 @@ def main():
     else:
         # Original method: direct windowing without episode splitting
         print("\nSlicing windows (without episode splitting)...")
-        X_train = create_windows(train_vals, WIN_SIZE, STRIDE)
-        y_train = np.zeros(len(X_train))
-        
-        X_test = create_windows(test_vals, WIN_SIZE, WIN_SIZE)
-        
+    X_train = create_windows(train_vals, WIN_SIZE, STRIDE)
+    y_train = np.zeros(len(X_train))
+    
+    X_test = create_windows(test_vals, WIN_SIZE, WIN_SIZE)
+    
         # Assign labels to test windows (window-based labeling)
-        y_test = []
-        n_test_windows = len(X_test)
-        for i in range(n_test_windows):
-            s = i * WIN_SIZE
-            e = s + WIN_SIZE
-            if e > len(test_labels_vals): break
-            label = 1 if np.sum(test_labels_vals[s:e]) > 0 else 0
-            y_test.append(label)
-        y_test = np.array(y_test)
+    y_test = []
+    n_test_windows = len(X_test)
+    for i in range(n_test_windows):
+        s = i * WIN_SIZE
+        e = s + WIN_SIZE
+        if e > len(test_labels_vals): break
+        label = 1 if np.sum(test_labels_vals[s:e]) > 0 else 0
+        y_test.append(label)
+    y_test = np.array(y_test)
     
     # 4. Normalize each window independently (per-window normalization)
     # This ensures no data leakage: each window is normalized using only its own statistics
